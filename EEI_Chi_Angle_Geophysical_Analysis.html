@@ -1,0 +1,568 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EEI χ-angle QI workbench</title>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+<script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js"></script>
+<style>
+  body { margin: 0; background: #f4f5f7; }
+  @media (prefers-color-scheme: dark) { body { background: #0f1218; } }
+</style>
+</head>
+<body>
+<div id="root"><p style="font-family:sans-serif;padding:20px">Loading… (internet is needed the first time to fetch React)</p></div>
+
+<script type="text/babel">
+const { useState, useMemo, useEffect } = React;
+
+/* =====================================================================
+   EEI χ-angle QI workbench
+   Half-space (OB / Reservoir / UB) -> A, B, EEI, optimal χ_litho & χ_fluid
+   ===================================================================== */
+
+const DEG = Math.PI / 180;
+const num = (v) => { const x = parseFloat(v); return Number.isFinite(x) ? x : NaN; };
+const wrap90 = (x) => { let y = x; while (y > 90) y -= 180; while (y <= -90) y += 180; return y; };
+const fmt = (x, d = 3) => (Number.isFinite(x) ? x.toFixed(d) : "–");
+const fmtAuto = (x) => (!Number.isFinite(x) ? "–" : Math.abs(x) >= 100 ? x.toFixed(0) : x.toFixed(3));
+const toDeg = (r) => r / DEG;
+const decimals = (step) => Math.max(0, Math.min(4, -Math.floor(Math.log10(step) + 1e-9)));
+
+function niceTicks(min, max, n = 5) {
+  if (min === max) { min -= 1; max += 1; }
+  const raw = (max - min) / n;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  const step = (norm < 1.5 ? 1 : norm < 3 ? 2 : norm < 7 ? 5 : 10) * mag;
+  const start = Math.floor(min / step + 1e-9) * step;
+  const end = Math.ceil(max / step - 1e-9) * step;
+  const t = [];
+  for (let v = start; v <= end + step * 0.5; v += step) t.push(+v.toFixed(10));
+  return t;
+}
+
+/* ------------------------- persistence ("memory") ------------------------- */
+const KEY_CUR = "eei:current";
+const KEY_SC = "eei:scenarios";
+const store = {
+  get(key) { try { return window.localStorage.getItem(key); } catch (e) { return null; } },
+  set(key, val) { try { window.localStorage.setItem(key, val); return true; } catch (e) { return false; } },
+};
+
+/* ------------------------- defaults ------------------------- */
+const DEFAULT_STATE = {
+  well: "Well-1",
+  rows: [
+    { id: "ob", name: "Overburden", vp: "3000", vs: "1500", rho: "2.40" },
+    { id: "res", name: "Reservoir (HC)", vp: "2500", vs: "1650", rho: "2.05" },
+    { id: "brine", name: "Reservoir (brine)", vp: "3100", vs: "1650", rho: "2.25" },
+    { id: "ub", name: "Underburden", vp: "3200", vs: "1600", rho: "2.42" },
+  ],
+  useBrine: true,
+  bgAngle: "-45",
+  kMode: "auto",
+  kManual: "0.25",
+  nearAng: "10",
+  farAng: "30",
+  customChi: "30",
+};
+const mergeRows = (rows) =>
+  DEFAULT_STATE.rows.map((d) => ({ ...d, ...((rows || []).find((r) => r.id === d.id) || {}) }));
+
+/* ------------------------- geophysics ------------------------- */
+function eeiCoefs(chi, K) {
+  const c = Math.cos(chi * DEG), s = Math.sin(chi * DEG);
+  return { p: c + s, q: -8 * K * s, r: c - 4 * K * s };
+}
+function eeiValue(l, ref, chi, K) {
+  const { p, q, r } = eeiCoefs(chi, K);
+  return ref.vp * ref.rho * Math.pow(l.vp / ref.vp, p) * Math.pow(l.vs / ref.vs, q) * Math.pow(l.rho / ref.rho, r);
+}
+// Aki-Richards two-term (Shuey): R(θ) = A + B sin²θ ;  R(χ) = A cosχ + B sinχ
+function interfaceAB(u, l) {
+  const mVp = (u.vp + l.vp) / 2, mVs = (u.vs + l.vs) / 2, mR = (u.rho + l.rho) / 2;
+  const dVp = (l.vp - u.vp) / mVp, dVs = (l.vs - u.vs) / mVs, dR = (l.rho - u.rho) / mR;
+  const k = (mVs / mVp) ** 2;
+  return { A: 0.5 * (dVp + dR), B: 0.5 * dVp - 2 * k * (dR + 2 * dVs) };
+}
+function avoClass(A, B) {
+  const t = 0.02;
+  if (A > t) return B < 0 ? "Class I" : "Class I (positive gradient)";
+  if (A >= -t) return "Class II / IIp (near-zero intercept)";
+  return B < 0 ? "Class III" : "Class IV";
+}
+function stackWeights(chi, nearA, farA) {
+  const sn = Math.sin(nearA * DEG) ** 2, sf = Math.sin(farA * DEG) ** 2, d = sf - sn;
+  if (!(Math.abs(d) > 1e-6)) return null;
+  const c = Math.cos(chi * DEG), s = Math.sin(chi * DEG);
+  const wn = (sf * c - s) / d, wf = (s - sn * c) / d;
+  return { wn, wf, gain: Math.hypot(wn, wf) };
+}
+
+function analyse(s) {
+  const warnings = [];
+  const L = {};
+  s.rows.forEach((r) => {
+    const vp = num(r.vp), vs = num(r.vs), rho = num(r.rho);
+    if (!(vp > 0 && vs > 0 && rho > 0)) {
+      if (r.id !== "brine" || s.useBrine) warnings.push(`${r.name}: enter positive Vp, Vs and density.`);
+      return;
+    }
+    if (vp / vs < 1.16) warnings.push(`${r.name}: Vp/Vs = ${(vp / vs).toFixed(2)} is non-physical (negative Poisson's ratio) – check units.`);
+    L[r.id] = { id: r.id, name: r.name, vp, vs, rho, ai: vp * rho, si: vs * rho, vpvs: vp / vs, pr: (vp * vp - 2 * vs * vs) / (2 * (vp * vp - vs * vs)) };
+  });
+  if (!L.ob || !L.res || !L.ub) return { ok: false, warnings, L };
+
+  const hasBrine = s.useBrine && !!L.brine;
+  const active = [L.ob, L.res, L.ub].concat(hasBrine ? [L.brine] : []);
+  const mean = (f) => active.reduce((a, l) => a + f(l), 0) / active.length;
+  const ref = { vp: mean((l) => l.vp), vs: mean((l) => l.vs), rho: mean((l) => l.rho) };
+  const Kauto = mean((l) => (l.vs / l.vp) ** 2);
+  let K = Kauto;
+  if (s.kMode === "manual") {
+    const km = num(s.kManual);
+    if (km > 0 && km < 1) K = km; else warnings.push("Manual K must be between 0 and 1 – using automatic K.");
+  }
+
+  const ifaces = [
+    { id: "top", short: "Top HC", label: "Top reservoir (HC)", color: "#dc2626", ...interfaceAB(L.ob, L.res) },
+    { id: "base", short: "Base HC", label: "Base reservoir (HC)", color: "#f59e0b", ...interfaceAB(L.res, L.ub) },
+  ];
+  if (hasBrine) {
+    ifaces.push({ id: "topw", short: "Top brine", label: "Top reservoir (brine)", color: "#2563eb", ...interfaceAB(L.ob, L.brine) });
+    ifaces.push({ id: "basew", short: "Base brine", label: "Base reservoir (brine)", color: "#60a5fa", ...interfaceAB(L.brine, L.ub) });
+  }
+
+  // background trend + optimal angles
+  const manualBeta = Number.isFinite(num(s.bgAngle)) ? num(s.bgAngle) : -45;
+  let beta = wrap90(manualBeta), bgSource = "manual background angle";
+  let dvec = null, bgvec = null;
+  if (hasBrine) {
+    const w = ifaces[2];
+    bgvec = { A: w.A, B: w.B };
+    if (Math.hypot(w.A, w.B) > 1e-5) { beta = wrap90(toDeg(Math.atan2(w.B, w.A))); bgSource = "top-brine-sand interface"; }
+    else warnings.push("Brine-sand interface has ~zero reflectivity; using manual background angle.");
+  }
+  const chiF = wrap90(beta + 90); // background normal: zero response from wet trend
+  let chiL = wrap90(beta);
+  if (hasBrine) {
+    dvec = { A: ifaces[0].A - ifaces[2].A, B: ifaces[0].B - ifaces[2].B };
+    if (Math.hypot(dvec.A, dvec.B) > 1e-5) chiL = wrap90(toDeg(Math.atan2(dvec.A, -dvec.B))); // null of fluid effect
+    else warnings.push("HC and brine cases are nearly identical – no fluid signal.");
+  }
+  const proj = (v, chi) => v.A * Math.cos(chi * DEG) + v.B * Math.sin(chi * DEG);
+  const fluidCapture = dvec && Math.hypot(dvec.A, dvec.B) > 1e-9 ? Math.abs(proj(dvec, chiF)) / Math.hypot(dvec.A, dvec.B) : NaN;
+  const lithCapture = bgvec && Math.hypot(bgvec.A, bgvec.B) > 1e-9 ? Math.abs(proj(bgvec, chiL)) / Math.hypot(bgvec.A, bgvec.B) : NaN;
+
+  let chiC = num(s.customChi); if (!Number.isFinite(chiC)) chiC = 0;
+  chiC = Math.max(-90, Math.min(90, chiC));
+
+  // EEI attribute table
+  const chiSet = [
+    { key: "L", label: "Lithology χ_L", chi: chiL },
+    { key: "F", label: "Fluid χ_F", chi: chiF },
+    { key: "C", label: "Custom χ", chi: chiC },
+    { key: "AI", label: "AI (χ = 0°)", chi: 0 },
+    { key: "SI", label: "Shear-like (χ = −45°, p = 0)", chi: -45 },
+  ].map((c) => ({
+    ...c, ...eeiCoefs(c.chi, K),
+    vals: Object.fromEntries(active.map((l) => [l.id, eeiValue(l, ref, c.chi, K)])),
+  }));
+
+  const chiGrid = Array.from({ length: 181 }, (_, i) => i - 90);
+  const thGrid = Array.from({ length: 46 }, (_, i) => i);
+
+  return {
+    ok: true, warnings, L, hasBrine, active, ref, K, Kauto, ifaces, beta, bgSource, chiL, chiF, chiC,
+    dvec, bgvec, fluidCapture, lithCapture, chiSet, chiGrid, thGrid,
+    sep: Math.abs(wrap90(chiL - chiF)),
+    cls: avoClass(ifaces[0].A, ifaces[0].B),
+  };
+}
+
+/* ------------------------- paste import ------------------------- */
+function parsePaste(text, rows) {
+  const out = rows.map((r) => ({ ...r }));
+  const seqOrder = ["ob", "res", "ub"];
+  let seq = 0, count = 0, brine = false;
+  text.split(/\r?\n/).forEach((line) => {
+    const nums = (line.match(/-?\d+(\.\d+)?/g) || []).map(Number);
+    if (nums.length < 3) return;
+    const [vp, vs, rho] = nums.slice(-3);
+    const lab = line.toLowerCase();
+    let id;
+    if (/brine|wet/.test(lab)) id = "brine";
+    else if (/over|\bob\b/.test(lab)) id = "ob";
+    else if (/under|\bub\b/.test(lab)) id = "ub";
+    else if (/res|\bhc\b|gas|oil|sand/.test(lab)) id = "res";
+    else id = seqOrder[seq++];
+    const row = out.find((r) => r.id === id);
+    if (!row) return;
+    row.vp = String(vp); row.vs = String(vs); row.rho = String(rho);
+    count++; if (id === "brine") brine = true;
+  });
+  return { rows: out, count, brine };
+}
+
+/* ------------------------- charts ------------------------- */
+function LineChart({ series, xDomain, xTicks, xLabel, yLabel, vlines = [], height = 260 }) {
+  const W = 520, H = height, m = { l: 58, r: 14, t: 14, b: 40 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const all = series.flatMap((s) => s.y);
+  const yt = niceTicks(Math.min(0, ...all), Math.max(0, ...all), 5);
+  const y0 = yt[0], y1 = yt[yt.length - 1];
+  const dec = decimals(yt[1] - yt[0]);
+  const sx = (x) => m.l + ((x - xDomain[0]) / (xDomain[1] - xDomain[0])) * iw;
+  const sy = (y) => m.t + ih - ((y - y0) / (y1 - y0)) * ih;
+  return (
+    <div>
+      <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img">
+        {yt.map((t) => (<g key={"y" + t}>
+          <line className="grid" x1={m.l} x2={W - m.r} y1={sy(t)} y2={sy(t)} />
+          <text className="tick" x={m.l - 6} y={sy(t) + 3} textAnchor="end">{t.toFixed(dec)}</text>
+        </g>))}
+        {xTicks.map((t) => (<g key={"x" + t}>
+          <line className="grid" x1={sx(t)} x2={sx(t)} y1={m.t} y2={m.t + ih} />
+          <text className="tick" x={sx(t)} y={H - m.b + 14} textAnchor="middle">{t}</text>
+        </g>))}
+        <line className="axis" x1={m.l} x2={W - m.r} y1={sy(0)} y2={sy(0)} />
+        <rect x={m.l} y={m.t} width={iw} height={ih} fill="none" className="axis" />
+        {series.map((s) => (
+          <path key={s.name} fill="none" stroke={s.color} strokeWidth="2" strokeDasharray={s.dash ? "5 4" : undefined}
+            d={s.x.map((x, i) => `${i ? "L" : "M"}${sx(x).toFixed(1)} ${sy(s.y[i]).toFixed(1)}`).join(" ")} />
+        ))}
+        {vlines.map((v, i) => (<g key={v.label}>
+          <line x1={sx(v.x)} x2={sx(v.x)} y1={m.t} y2={m.t + ih} stroke={v.color} strokeWidth="1.5" strokeDasharray="3 3" />
+          <text x={sx(v.x) + (v.x > 45 ? -4 : 4)} y={m.t + 11 + i * 12} fontSize="10" fill={v.color} textAnchor={v.x > 45 ? "end" : "start"}>{v.label}</text>
+        </g>))}
+        <text className="lbl" x={m.l + iw / 2} y={H - 6} textAnchor="middle">{xLabel}</text>
+        <text className="lbl" transform={`translate(13 ${m.t + ih / 2}) rotate(-90)`} textAnchor="middle">{yLabel}</text>
+      </svg>
+      <div className="legend">
+        {series.map((s) => (<span key={s.name}><i style={{ background: s.color, opacity: s.dash ? 0.6 : 1 }} />{s.name}</span>))}
+      </div>
+    </div>
+  );
+}
+
+function ABPlot({ R }) {
+  const { ifaces, beta, chiL, chiF, chiC } = R;
+  const W = 520, H = 520, m = 52;
+  const mx = Math.max(0.06, ...ifaces.flatMap((i) => [Math.abs(i.A), Math.abs(i.B)])) * 1.3;
+  const ticks = niceTicks(-mx, mx, 6);
+  const lim = Math.max(Math.abs(ticks[0]), Math.abs(ticks[ticks.length - 1]));
+  const sx = (a) => m + ((a + lim) / (2 * lim)) * (W - 2 * m);
+  const sy = (b) => H - m - ((b + lim) / (2 * lim)) * (H - 2 * m);
+  const dec = decimals(ticks[1] - ticks[0]);
+  const ray = (angle, color, dash, label, key) => {
+    const c = Math.cos(angle * DEG), s = Math.sin(angle * DEG);
+    const t = lim * 1.5;
+    const te = (lim / Math.max(Math.abs(c), Math.abs(s))) * 0.86;
+    return (<g key={key} clipPath="url(#abclip)">
+      <line x1={sx(-c * t)} y1={sy(-s * t)} x2={sx(c * t)} y2={sy(s * t)} stroke={color} strokeWidth="2" strokeDasharray={dash} />
+      <text x={sx(c * te) - 4} y={sy(s * te) - 5} fontSize="11" fontWeight="600" fill={color} textAnchor="end">{label}</text>
+    </g>);
+  };
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img">
+      <defs><clipPath id="abclip"><rect x={m} y={m} width={W - 2 * m} height={H - 2 * m} /></clipPath></defs>
+      {ticks.filter((t) => Math.abs(t) <= lim + 1e-9).map((t) => (<g key={t}>
+        <line className="grid" x1={sx(t)} x2={sx(t)} y1={m} y2={H - m} />
+        <line className="grid" x1={m} x2={W - m} y1={sy(t)} y2={sy(t)} />
+        <text className="tick" x={sx(t)} y={H - m + 14} textAnchor="middle">{t.toFixed(dec)}</text>
+        <text className="tick" x={m - 6} y={sy(t) + 3} textAnchor="end">{t.toFixed(dec)}</text>
+      </g>))}
+      <rect x={m} y={m} width={W - 2 * m} height={H - 2 * m} fill="none" className="axis" />
+      <line className="axis" x1={m} x2={W - m} y1={sy(0)} y2={sy(0)} />
+      <line className="axis" x1={sx(0)} x2={sx(0)} y1={m} y2={H - m} />
+      <g className="quad" fontSize="12">
+        <text x={m + 8} y={H - m - 8}>Class III</text>
+        <text x={m + 8} y={m + 16}>Class IV</text>
+        <text x={W - m - 8} y={H - m - 8} textAnchor="end">Class I / IIp</text>
+        <text x={W - m - 8} y={m + 16} textAnchor="end">A &gt; 0, B &gt; 0</text>
+      </g>
+      {ray(beta, "#8b93a0", "6 4", "background trend", "bg")}
+      {ray(chiF, "#d4a017", null, `fluid χ_F = ${chiF.toFixed(1)}° (⊥ background)`, "f")}
+      {ray(chiL, "#2e9e5b", null, `litho χ_L = ${chiL.toFixed(1)}°`, "l")}
+      {ray(chiC, "#0e9aa7", "2 4", `custom ${chiC.toFixed(0)}°`, "c")}
+      {ifaces.map((i) => (<g key={i.id}>
+        <circle cx={sx(i.A)} cy={sy(i.B)} r="6.5" fill={i.color} stroke="#fff" strokeWidth="1.2">
+          <title>{`${i.label}: A=${i.A.toFixed(4)}, B=${i.B.toFixed(4)}`}</title>
+        </circle>
+        <text x={sx(i.A) + (sx(i.A) > W - 110 ? -10 : 10)} y={sy(i.B) - 9} fontSize="11" fill={i.color} fontWeight="600"
+          textAnchor={sx(i.A) > W - 110 ? "end" : "start"}>{i.short}</text>
+      </g>))}
+      <text className="lbl" x={W - m} y={sy(0) - 6} textAnchor="end">Intercept A →</text>
+      <text className="lbl" x={sx(0) + 6} y={m - 6}>Gradient B ↑</text>
+    </svg>
+  );
+}
+
+function LayerCake({ R }) {
+  const { L, hasBrine } = R;
+  const W = 340, x0 = 44, x1 = 330;
+  const Block = ({ l, y, h, fill, xa, xb }) => (
+    <g>
+      <rect x={xa} y={y} width={xb - xa} height={h} fill={fill} fillOpacity="0.38" stroke="#8b93a0" />
+      <text x={(xa + xb) / 2} y={y + h / 2 - 12} textAnchor="middle" fontSize="11" fontWeight="600" fill="currentColor">{l.name}</text>
+      <text x={(xa + xb) / 2} y={y + h / 2 + 3} textAnchor="middle" fontSize="10" fill="currentColor">Vp {l.vp} · Vs {l.vs}</text>
+      <text x={(xa + xb) / 2} y={y + h / 2 + 17} textAnchor="middle" fontSize="10" fill="currentColor">ρ {l.rho} · AI {l.ai.toFixed(0)}</text>
+    </g>
+  );
+  const mid = (x0 + x1) / 2;
+  return (
+    <svg viewBox={`0 0 ${W} 320`} width="100%" role="img" style={{ color: "var(--fg)" }}>
+      <Block l={L.ob} y={20} h={85} fill="#9ca3af" xa={x0} xb={x1} />
+      {hasBrine ? (<>
+        <Block l={L.res} y={105} h={105} fill="#ef4444" xa={x0} xb={mid} />
+        <Block l={L.brine} y={105} h={105} fill="#3b82f6" xa={mid} xb={x1} />
+      </>) : (<Block l={L.res} y={105} h={105} fill="#ef4444" xa={x0} xb={x1} />)}
+      <Block l={L.ub} y={210} h={85} fill="#6b7280" xa={x0} xb={x1} />
+      <text x="4" y="104" fontSize="11" fontWeight="700" fill="#dc2626">I1</text>
+      <text x="4" y="214" fontSize="11" fontWeight="700" fill="#f59e0b">I2</text>
+      <text x={x0} y="312" fontSize="10" fill="var(--muted)">I1 = top reservoir, I2 = base reservoir · depth ↓</text>
+    </svg>
+  );
+}
+
+/* ------------------------- App ------------------------- */
+function App() {
+  const [s, setS] = useState(DEFAULT_STATE);
+  const [loaded, setLoaded] = useState(false);
+  const [status, setStatus] = useState("");
+  const [scen, setScen] = useState([]);
+  const [scName, setScName] = useState("");
+  const [paste, setPaste] = useState("");
+  const [msg, setMsg] = useState("");
+
+  const set = (patch) => setS((p) => ({ ...p, ...patch }));
+  const setRow = (id, k, v) => setS((p) => ({ ...p, rows: p.rows.map((r) => (r.id === id ? { ...r, [k]: v } : r)) }));
+
+  // load memory
+  useEffect(() => {
+    const cur = store.get(KEY_CUR);
+    if (cur) { try { const p = JSON.parse(cur); setS({ ...DEFAULT_STATE, ...p, rows: mergeRows(p.rows) }); } catch (e) {} }
+    const sc = store.get(KEY_SC);
+    if (sc) { try { setScen(JSON.parse(sc)); } catch (e) {} }
+    setLoaded(true);
+  }, []);
+  // auto-save
+  useEffect(() => {
+    if (!loaded) return;
+    const t = setTimeout(() => { setStatus(store.set(KEY_CUR, JSON.stringify(s)) ? "● auto-saved" : "○ not persisted"); }, 400);
+    return () => clearTimeout(t);
+  }, [s, loaded]);
+  useEffect(() => { if (loaded) store.set(KEY_SC, JSON.stringify(scen)); }, [scen, loaded]);
+
+  const R = useMemo(() => analyse(s), [s]);
+  const nearA = num(s.nearAng), farA = num(s.farAng);
+
+  const saveScenario = () => {
+    const name = (scName || s.well || "Scenario").trim();
+    setScen((p) => [{ name, savedAt: new Date().toISOString(), data: s }, ...p.filter((x) => x.name !== name)]);
+    setMsg(`Saved “${name}”.`);
+  };
+  const loadScenario = (sc) => { setS({ ...DEFAULT_STATE, ...sc.data, rows: mergeRows(sc.data.rows) }); setMsg(`Loaded “${sc.name}”.`); };
+  const doPaste = () => {
+    const r = parsePaste(paste, s.rows);
+    if (!r.count) { setMsg("No rows recognised – need 3 numbers (Vp, Vs, Rho) per line."); return; }
+    setS((p) => ({ ...p, rows: r.rows, useBrine: r.brine ? true : p.useBrine }));
+    setMsg(`Imported ${r.count} row(s).`);
+  };
+
+  const stackRows = R.ok ? [
+    { label: "Lithology χ_L", chi: R.chiL }, { label: "Fluid χ_F", chi: R.chiF }, { label: "Custom χ", chi: R.chiC },
+  ].map((c) => ({ ...c, w: stackWeights(c.chi, nearA, farA),
+    theta: c.chi >= 0 && c.chi <= 45 ? toDeg(Math.asin(Math.sqrt(Math.tan(c.chi * DEG)))) : NaN })) : [];
+
+  return (
+    <div className="eei">
+      <style>{CSS}</style>
+      <header>
+        <div>
+          <h1>EEI χ-angle workbench</h1>
+          <p className="sub">Half-space Vp / Vs / ρ → A–B, EEI attributes, optimal litho & fluid χ for angle-stack combination</p>
+        </div>
+        <span className="chip">{status}</span>
+      </header>
+
+      {/* ---------------- inputs ---------------- */}
+      <section className="card">
+        <h2>1 · Rock properties <span className="muted">(Vp, Vs in m/s · ρ in g/cc)</span></h2>
+        <div className="row">
+          <label>Well / case <input type="text" value={s.well} onChange={(e) => set({ well: e.target.value })} style={{ width: 140 }} /></label>
+        </div>
+        <div className="scroll">
+          <table className="tbl">
+            <thead><tr><th>Layer</th><th>Vp</th><th>Vs</th><th>ρ</th><th>Vp/Vs</th><th>AI</th><th>PR</th></tr></thead>
+            <tbody>
+              {s.rows.map((r) => {
+                const l = R.L && R.L[r.id]; const isB = r.id === "brine";
+                return (
+                  <tr key={r.id} style={isB && !s.useBrine ? { opacity: 0.5 } : null}>
+                    <td className="nm">{isB && <input type="checkbox" title="use brine case" checked={s.useBrine} onChange={(e) => set({ useBrine: e.target.checked })} />} {r.name}</td>
+                    {["vp", "vs", "rho"].map((k) => (
+                      <td key={k}><input type="number" step={k === "rho" ? "0.01" : "10"} value={r[k]} onChange={(e) => setRow(r.id, k, e.target.value)} /></td>
+                    ))}
+                    <td>{l ? fmt(l.vpvs, 2) : "–"}</td><td>{l ? fmt(l.ai, 0) : "–"}</td><td>{l ? fmt(l.pr, 3) : "–"}</td>
+                  </tr>);
+              })}
+            </tbody>
+          </table>
+        </div>
+        <p className="muted small">Tick the brine row to supply a wet-sand case: it defines the background trend, so χ_F and χ_L are derived from your data. Without it, set the background angle manually.</p>
+
+        <div className="row wrap">
+          <label>K = (Vs/Vp)²
+            <select value={s.kMode} onChange={(e) => set({ kMode: e.target.value })}>
+              <option value="auto">auto (mean of layers)</option><option value="manual">manual</option>
+            </select>
+          </label>
+          {s.kMode === "manual" && <input type="number" step="0.01" value={s.kManual} onChange={(e) => set({ kManual: e.target.value })} style={{ width: 70 }} />}
+          <label>Background angle (°)
+            <input type="number" step="1" value={s.bgAngle} disabled={R.ok && R.hasBrine} onChange={(e) => set({ bgAngle: e.target.value })} style={{ width: 70 }} />
+          </label>
+          <label>Near stack θ (°) <input type="number" value={s.nearAng} onChange={(e) => set({ nearAng: e.target.value })} style={{ width: 60 }} /></label>
+          <label>Far stack θ (°) <input type="number" value={s.farAng} onChange={(e) => set({ farAng: e.target.value })} style={{ width: 60 }} /></label>
+        </div>
+        <div className="row">
+          <label style={{ flex: 1 }}>Custom χ: <b>{R.ok ? R.chiC.toFixed(0) : s.customChi}°</b>
+            <input type="range" min="-90" max="90" step="1" value={num(s.customChi) || 0} onChange={(e) => set({ customChi: e.target.value })} style={{ width: "100%" }} />
+          </label>
+        </div>
+        {(R.warnings || []).map((w) => <div key={w} className="warn">⚠ {w}</div>)}
+      </section>
+
+      {!R.ok && <section className="card"><p>Enter valid positive Vp, Vs and density for overburden, reservoir and underburden.</p></section>}
+
+      {R.ok && (<>
+        {/* ---------------- headline ---------------- */}
+        <section className="cards">
+          <div className="kpi" style={{ borderColor: "#2e9e5b" }}><span>Lithology χ_L</span><b>{R.chiL.toFixed(1)}°</b>
+            <small>{R.hasBrine ? "fluid effect nulled" : "along background"}</small></div>
+          <div className="kpi" style={{ borderColor: "#d4a017" }}><span>Fluid χ_F</span><b>{R.chiF.toFixed(1)}°</b><small>background-normal (wet trend nulled)</small></div>
+          <div className="kpi"><span>K (Vs/Vp)²</span><b>{R.K.toFixed(3)}</b><small>auto {R.Kauto.toFixed(3)}</small></div>
+          <div className="kpi"><span>Top-HC AVO</span><b style={{ fontSize: 15 }}>{R.cls}</b><small>A {fmt(R.ifaces[0].A)} · B {fmt(R.ifaces[0].B)}</small></div>
+          <div className="kpi"><span>χ_L – χ_F separation</span><b>{R.sep.toFixed(0)}°</b>
+            <small>{R.sep < 20 ? "⚠ stacks will be correlated" : R.sep > 70 ? "near-orthogonal – good" : "moderate"}</small></div>
+          {R.hasBrine && <div className="kpi"><span>Signal capture</span><b style={{ fontSize: 15 }}>F {fmt(R.fluidCapture * 100, 0)}% · L {fmt(R.lithCapture * 100, 0)}%</b><small>of HC-vs-brine / bg vector</small></div>}
+        </section>
+
+        {/* ---------------- plots ---------------- */}
+        <section className="grid">
+          <div className="card"><h2>Interfaces (layer-cake)</h2><LayerCake R={R} /></div>
+          <div className="card"><h2>Intercept – Gradient crossplot</h2>
+            <ABPlot R={R} />
+            <p className="muted small">Background trend from {R.bgSource}. The fluid axis is its normal; the litho axis is set so the HC-vs-brine difference projects to zero. Base-reservoir points sit at the mirror position of their top interfaces.</p>
+          </div>
+          <div className="card"><h2>EEI reflectivity vs χ</h2>
+            <LineChart height={280} xDomain={[-90, 90]} xTicks={[-90, -60, -30, 0, 30, 60, 90]} xLabel="χ (degrees)" yLabel="R(χ) = A cosχ + B sinχ"
+              series={[
+                ...R.ifaces.map((i) => ({ name: i.label, color: i.color, x: R.chiGrid, y: R.chiGrid.map((c) => i.A * Math.cos(c * DEG) + i.B * Math.sin(c * DEG)) })),
+                ...(R.dvec ? [{ name: "HC − brine (fluid contrast)", color: "#a855f7", dash: true, x: R.chiGrid, y: R.chiGrid.map((c) => R.dvec.A * Math.cos(c * DEG) + R.dvec.B * Math.sin(c * DEG)) }] : []),
+              ]}
+              vlines={[{ x: R.chiL, color: "#2e9e5b", label: `χ_L ${R.chiL.toFixed(0)}°` }, { x: R.chiF, color: "#d4a017", label: `χ_F ${R.chiF.toFixed(0)}°` }, { x: R.chiC, color: "#0e9aa7", label: `custom ${R.chiC.toFixed(0)}°` }]} />
+          </div>
+          <div className="card"><h2>AVO response R(θ)</h2>
+            <LineChart height={280} xDomain={[0, 45]} xTicks={[0, 10, 20, 30, 40]} xLabel="Incidence angle θ (degrees)" yLabel="R(θ) = A + B sin²θ"
+              series={R.ifaces.map((i) => ({ name: i.label, color: i.color, x: R.thGrid, y: R.thGrid.map((t) => i.A + i.B * Math.sin(t * DEG) ** 2) }))} />
+          </div>
+        </section>
+
+        {/* ---------------- tables ---------------- */}
+        <section className="card" style={{ marginTop: 14 }}>
+          <h2>2 · EEI attributes <span className="muted">EEI = Vp₀ρ₀ (Vp/Vp₀)^p (Vs/Vs₀)^q (ρ/ρ₀)^r</span></h2>
+          <div className="scroll">
+            <table className="tbl">
+              <thead><tr><th>Attribute</th><th>χ°</th><th>p</th><th>q</th><th>r</th>
+                {R.active.map((l) => <th key={l.id}>{l.name}</th>)}<th>HC / OB</th>{R.hasBrine && <th>HC / brine</th>}</tr></thead>
+              <tbody>
+                {R.chiSet.map((c) => (
+                  <tr key={c.key}>
+                    <td className="nm">{c.label}</td><td>{c.chi.toFixed(1)}</td><td>{fmt(c.p, 2)}</td><td>{fmt(c.q, 2)}</td><td>{fmt(c.r, 2)}</td>
+                    {R.active.map((l) => <td key={l.id}>{fmtAuto(c.vals[l.id])}</td>)}
+                    <td>{fmt(c.vals.res / c.vals.ob, 3)}</td>{R.hasBrine && <td>{fmt(c.vals.res / c.vals.brine, 3)}</td>}
+                  </tr>))}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">Reference Vp₀, Vs₀, ρ₀ = mean of the active layers ({R.ref.vp.toFixed(0)}, {R.ref.vs.toFixed(0)}, {R.ref.rho.toFixed(2)}). Absolute EEI scales with these; use the ratios to compare angles.</p>
+        </section>
+
+        <section className="card">
+          <h2>3 · Stack recipe from near / far angle stacks</h2>
+          <div className="scroll">
+            <table className="tbl">
+              <thead><tr><th>Stack</th><th>χ°</th><th>Equivalent θ</th><th>w near ({s.nearAng}°)</th><th>w far ({s.farAng}°)</th><th>Noise gain</th></tr></thead>
+              <tbody>
+                {stackRows.map((r) => (
+                  <tr key={r.label}><td className="nm">{r.label}</td><td>{r.chi.toFixed(1)}</td>
+                    <td>{Number.isFinite(r.theta) ? r.theta.toFixed(1) + "°" : "n/a (combine stacks)"}</td>
+                    <td>{r.w ? fmt(r.w.wn, 3) : "–"}</td><td>{r.w ? fmt(r.w.wf, 3) : "–"}</td>
+                    <td className={r.w && r.w.gain > 3 ? "bad" : ""}>{r.w ? fmt(r.w.gain, 2) : "–"}</td></tr>))}
+              </tbody>
+            </table>
+          </div>
+          <p className="muted small">R(χ) = w_near·R_near + w_far·R_far, derived from A = (sin²θf·Rn − sin²θn·Rf)/Δ and B = (Rf − Rn)/Δ. Large weights amplify noise – widen the near/far separation or accept a compromise χ.</p>
+        </section>
+      </>)}
+
+      {/* ---------------- memory ---------------- */}
+      <section className="card">
+        <h2>4 · Memory & import</h2>
+        <div className="row wrap">
+          <input type="text" placeholder="Scenario name" value={scName} onChange={(e) => setScName(e.target.value)} style={{ width: 180 }} />
+          <button onClick={saveScenario}>Save scenario</button>
+          <button className="ghost" onClick={() => { setS(DEFAULT_STATE); setMsg("Reset to example."); }}>Reset to example</button>
+        </div>
+        {scen.length > 0 && (
+          <table className="tbl"><tbody>
+            {scen.map((sc) => (
+              <tr key={sc.name}><td className="nm">{sc.name}</td><td className="muted small">{new Date(sc.savedAt).toLocaleString()}</td>
+                <td><button onClick={() => loadScenario(sc)}>Load</button> <button className="ghost" onClick={() => setScen((p) => p.filter((x) => x.name !== sc.name))}>Delete</button></td></tr>))}
+          </tbody></table>)}
+        <p className="muted small" style={{ marginTop: 12 }}>Paste a table (tab, comma or space separated; label then Vp Vs Rho). Labels containing over/under/reservoir/brine are matched; otherwise rows fill OB → Reservoir → UB.</p>
+        <textarea rows="5" value={paste} onChange={(e) => setPaste(e.target.value)} placeholder={"Overburden\t3000\t1500\t2.40\nReservoir HC\t2500\t1650\t2.05\nReservoir brine\t3100\t1650\t2.25\nUnderburden\t3200\t1600\t2.42"} />
+        <div className="row"><button onClick={doPaste}>Import pasted table</button><span className="muted small">{msg}</span></div>
+      </section>
+    </div>
+  );
+}
+
+/* ------------------------- styles ------------------------- */
+const CSS = `
+.eei{--page:#f4f5f7;--fg:#1f2328;--muted:#6b7280;--card:#fff;--line:#d9dde3;--grid:#e8ebef;--axis:#8b93a0;--inp:#fff;--accent:#2563eb;
+  font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:var(--fg);background:var(--page);padding:16px;max-width:1200px;margin:0 auto;font-size:14px}
+@media (prefers-color-scheme: dark){.eei{--page:#0f1218;--fg:#e6e8eb;--muted:#9aa3af;--card:#1b1f27;--line:#2d333d;--grid:#2a2f38;--axis:#6b7380;--inp:#11141a}}
+.eei header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:12px}
+.eei h1{font-size:20px;margin:0}.eei h2{font-size:15px;margin:0 0 10px}.eei .sub{margin:2px 0 0;color:var(--muted)}
+.eei .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px;margin-bottom:14px}
+.eei .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px;margin-bottom:0}
+.eei .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-bottom:14px}
+.eei .kpi{background:var(--card);border:1px solid var(--line);border-left-width:4px;border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:2px}
+.eei .kpi span{color:var(--muted);font-size:12px}.eei .kpi b{font-size:22px}.eei .kpi small{color:var(--muted);font-size:11px}
+.eei .chip{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:12px;padding:3px 10px;white-space:nowrap}
+.eei .row{display:flex;gap:14px;align-items:center;margin:10px 0}.eei .wrap{flex-wrap:wrap}
+.eei label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--muted)}
+.eei input[type=number],.eei input[type=text],.eei select,.eei textarea{background:var(--inp);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:5px 7px;font-size:13px}
+.eei textarea{width:100%;box-sizing:border-box;font-family:ui-monospace,Menlo,monospace;margin-bottom:8px}
+.eei .tbl{border-collapse:collapse;width:100%}.eei .tbl th,.eei .tbl td{padding:5px 8px;text-align:right;border-bottom:1px solid var(--line);white-space:nowrap}
+.eei .tbl th{color:var(--muted);font-weight:600;font-size:12px}.eei .tbl td.nm,.eei .tbl th:first-child{text-align:left}
+.eei .tbl td input[type=number]{width:90px;text-align:right}
+.eei button{background:var(--accent);color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:13px}
+.eei button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+.eei .scroll{overflow-x:auto}.eei .muted{color:var(--muted);font-weight:400}.eei .small{font-size:12px}
+.eei .warn{color:#b45309;font-size:13px;margin-top:6px}.eei .bad{color:#dc2626;font-weight:700}
+.eei svg .grid{stroke:var(--grid);stroke-width:1}.eei svg .axis{stroke:var(--axis);stroke-width:1.2}
+.eei svg .tick{fill:var(--muted);font-size:10px}.eei svg .lbl{fill:var(--muted);font-size:11px}.eei svg .quad{fill:var(--muted);opacity:.45}
+.eei .legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;color:var(--muted);margin-top:4px}
+.eei .legend i{display:inline-block;width:14px;height:3px;margin-right:5px;vertical-align:middle;border-radius:2px}
+`;
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
